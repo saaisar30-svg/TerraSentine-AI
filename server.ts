@@ -3,6 +3,12 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  formatGeminiError,
+  parseImageDataUrl,
+  sanitizeBbox,
+  validateOptionalServerGps,
+} from './src/utils/validation.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,30 +46,6 @@ interface RawAnalyzeBody {
   } | null;
 }
 
-function parseDataUrl(dataUrl: string): { mimeType: string; base64Data: string } | null {
-  if (!dataUrl.startsWith('data:')) return null;
-  const marker = ';base64,';
-  const idx = dataUrl.indexOf(marker);
-  if (idx === -1) return null;
-  const rawMime = dataUrl.slice(5, idx).split(';')[0].trim().toLowerCase();
-  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
-  if (!['image/jpeg', 'image/png', 'image/webp'].includes(mimeType)) {
-    return null;
-  }
-  const base64Data = dataUrl.slice(idx + marker.length).replace(/\s+/g, '');
-  if (!base64Data) return null;
-  return { mimeType, base64Data };
-}
-
-function sanitizeBbox(bbox: unknown): [number, number, number, number] | null {
-  if (!Array.isArray(bbox) || bbox.length !== 4) return null;
-  const nums = bbox.map((n) => Number(n));
-  if (nums.some((n) => !Number.isFinite(n))) return null;
-  const [ymin, xmin, ymax, xmax] = nums.map((n) => Math.max(0, Math.min(1000, Math.round(n))));
-  if (ymax <= ymin || xmax <= xmin) return null;
-  return [ymin, xmin, ymax, xmax];
-}
-
 async function callGeminiWithRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -81,93 +63,6 @@ async function callGeminiWithRetry<T>(fn: () => Promise<T>, maxRetries = 1): Pro
     }
   }
   throw lastError;
-}
-
-function formatGeminiError(error: unknown): {
-  status: number;
-  errorCode: string;
-  message: string;
-} {
-  const rawMessage = error instanceof Error ? error.message : 'Unexpected server error.';
-
-  let parsedMessage = rawMessage;
-  let parsedCode: number | undefined;
-  let parsedStatus: string | undefined;
-
-  try {
-    const jsonStart = rawMessage.indexOf('{');
-    if (jsonStart !== -1) {
-      const obj = JSON.parse(rawMessage.slice(jsonStart)) as {
-        error?: { code?: number; message?: string; status?: string };
-      };
-      if (obj?.error) {
-        parsedCode = obj.error.code;
-        parsedStatus = obj.error.status;
-        if (obj.error.message) {
-          parsedMessage = obj.error.message;
-        }
-      }
-    }
-  } catch {
-    // Keep rawMessage when not embedded JSON
-  }
-
-  if (parsedMessage.includes('GEMINI_API_KEY')) {
-    return { status: 503, errorCode: 'GEMINI_NOT_CONFIGURED', message: parsedMessage };
-  }
-  if (
-    parsedCode === 403 ||
-    parsedCode === 400 ||
-    parsedStatus === 'PERMISSION_DENIED' ||
-    rawMessage.includes('PERMISSION_DENIED') ||
-    rawMessage.includes('API_KEY_INVALID')
-  ) {
-    return {
-      status: 403,
-      errorCode: 'GEMINI_AUTH_ERROR',
-      message: 'Gemini API authentication failed. Live AI analysis is currently unavailable.',
-    };
-  }
-  if (
-    parsedCode === 429 ||
-    parsedStatus === 'RESOURCE_EXHAUSTED' ||
-    rawMessage.includes('RESOURCE_EXHAUSTED')
-  ) {
-    return {
-      status: 429,
-      errorCode: 'QUOTA_EXHAUSTED',
-      message:
-        'Gemini API free-tier quota is exhausted (429 RESOURCE_EXHAUSTED). Live Gemini analysis is temporarily unavailable; use Demo Mode to continue with clearly labeled simulated sample data.',
-    };
-  }
-  if (
-    parsedMessage.toLowerCase().includes('timeout') ||
-    parsedMessage.toLowerCase().includes('aborted')
-  ) {
-    return {
-      status: 504,
-      errorCode: 'GEMINI_TIMEOUT',
-      message: 'Gemini analysis request timed out. Live AI is temporarily unavailable.',
-    };
-  }
-  if (
-    rawMessage.toLowerCase().includes('fetch failed') ||
-    rawMessage.toLowerCase().includes('enotfound') ||
-    rawMessage.toLowerCase().includes('econnrefused') ||
-    rawMessage.toLowerCase().includes('network')
-  ) {
-    return {
-      status: 503,
-      errorCode: 'GEMINI_UNAVAILABLE',
-      message: 'Unable to reach Gemini API upstream service. Live AI is temporarily unavailable.',
-    };
-  }
-
-  return {
-    status: 500,
-    errorCode: 'GEMINI_ERROR',
-    message: parsedMessage.split('\n')[0].slice(0, 300),
-  };
 }
 
 async function startServer() {
@@ -191,7 +86,7 @@ async function startServer() {
         return;
       }
 
-      const parsed = parseDataUrl(body.imageDataUrl);
+      const parsed = parseImageDataUrl(body.imageDataUrl);
       if (!parsed) {
         res.status(400).json({
           error: 'Invalid image format. Supported formats are JPEG, PNG, and WebP base64 data URLs.',
@@ -200,26 +95,12 @@ async function startServer() {
       }
 
       // Validate optional GPS coordinates if supplied — never invent GPS coordinates
-      let validatedGps: { lat: number; lng: number } | null = null;
-      if (body.gps && typeof body.gps === 'object') {
-        const lat = Number(body.gps.lat);
-        const lng = Number(body.gps.lng);
-        if (
-          Number.isFinite(lat) &&
-          Number.isFinite(lng) &&
-          lat >= -90 &&
-          lat <= 90 &&
-          lng >= -180 &&
-          lng <= 180
-        ) {
-          validatedGps = { lat, lng };
-        } else if (body.gps.lat !== undefined || body.gps.lng !== undefined) {
-          res.status(400).json({
-            error: 'Supplied GPS coordinates are out of valid range (lat -90..90, lng -180..180).',
-          });
-          return;
-        }
+      const gpsCheck = validateOptionalServerGps(body.gps);
+      if (!gpsCheck.ok) {
+        res.status(400).json({ error: gpsCheck.error });
+        return;
       }
+      const validatedGps = gpsCheck.gps;
 
       const fileName =
         typeof body.fileName === 'string' && body.fileName.trim()
