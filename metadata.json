@@ -1,0 +1,6 @@
+{
+  "name": "DisasterAI – Intelligent Disaster Assessment & Response System",
+  "description": "Emergency response aerial imagery assessment dashboard powered by Gemini AI visual estimates and Google Maps coordinate plotting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
